@@ -35,6 +35,13 @@
   .rec-group h3 { font-size:13px; color:var(--strong); margin:14px 0 6px; }
   table.rec th { position:relative; top:auto; }
   .rec-empty { color:var(--muted); margin:4px 0 0; }
+  section#recomendaciones-tabs { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:8px 12px; margin:0 0 14px; }
+  .tab-list { display:flex; gap:6px; border-bottom:1px solid var(--line); margin-bottom:10px; }
+  .tab-list button { border-bottom:none; border-radius:5px 5px 0 0; }
+  .tab-list button[aria-selected="true"] { color:var(--strong); border-color:var(--accent); font-weight:600; }
+  .wrec-prioridad { color:var(--strong); font-weight:600; margin:0 0 4px; }
+  table.wrec th { position:relative; top:auto; }
+  table.wrec tr.wrec-first td { border-top:2px solid var(--line); }
 </style>
 </head>
 <body>
@@ -104,6 +111,25 @@
     </div>
     <div id="rec-groups"></div>
   </details>
+  <section id="recomendaciones-tabs">
+    <div class="tab-list" role="tablist">
+      {% for rec in recomendaciones %}<button type="button" role="tab" id="{{ rec.id }}-tab" data-panel="{{ rec.id }}-panel" aria-selected="{{ 'true' if loop.first else 'false' }}">{{ rec.titulo }}</button>{% endfor %}
+    </div>
+    {% for rec in recomendaciones %}
+    <div class="wrec-panel" role="tabpanel" id="{{ rec.id }}-panel" aria-labelledby="{{ rec.id }}-tab"{% if not loop.first %} hidden{% endif %}>
+      <p class="wrec-prioridad">{{ rec.prioridad }}</p>
+      <p class="note">Filtros: {{ rec_filtros }}. <span id="{{ rec.id }}-status"></span></p>
+      <table class="wrec">
+        <tbody class="wrec-head">
+          <tr>
+            <th class="l">Estrategia</th><th class="l">Configuración</th><th class="l">Período</th><th>Trades</th>{% for c in rec.criterios %}<th>{{ criterio_label[c] }}</th>{% endfor %}<th>PF</th><th>Sharpe</th><th>Max DD</th><th>Puntaje</th>
+          </tr>
+        </tbody>
+        <tbody id="{{ rec.id }}-body" data-criterios="{{ rec.criterios | join(',') }}"></tbody>
+      </table>
+    </div>
+    {% endfor %}
+  </section>
   <p class="note">Fuente: <code>indicadores/backtest/stats/resultados.csv</code>. Umbrales de <code>odd/tasks/indicadores/backtest/checklist.md</code>. TP/SL en USD totales de la operacion; con N contratos la distancia en puntos se divide entre N y el PnL y la comision escalan por N. "Top 3" ≤ 50% es un supuesto propio. Las corridas sin datos figuran como pendiente.</p>
   <table id="results">
     <thead>

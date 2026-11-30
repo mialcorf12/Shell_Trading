@@ -368,3 +368,191 @@ def test_index_has_closed_recommended_accordion(tmp_path):
     assert heads == ["Estrategia", "SL $", "Contratos", "Aprueba (de 3años)", "Neto 6a $", "Neto 3a $",
                      "Neto 1a $", "PF", "Expectancy $", "Net $", "Racha pérd.", "Sharpe",
                      "Top3 %", "Veredicto", "Win %"]
+
+
+# --- Recomendación 1 y 2 (tabs, S15) ---
+
+REC1_PRIORIDAD = ("Orden de prioridad: Win% (más alto mejor), Top3% (más bajo mejor, la ganancia depende "
+                  "menos de 3 trades), Net$ (más alto mejor), mismo peso.")
+REC2_PRIORIDAD = "Orden de prioridad: Net$ (peso 3), Win% (peso 2), Top3% (peso 1)."
+REC_FILTROS = "TP < 600 (incluye 1:1), ventanas 3 y 1 años, Net$ > 0 y al menos 30 trades en ambas"
+W_REC1 = {"win_rate_pct": 1, "top3_pct": 1, "net_profit_usd": 1}
+W_REC2 = {"net_profit_usd": 3, "win_rate_pct": 2, "top3_pct": 1}
+REAL_CSV = APP_DIR.parent / "resultados.csv"
+
+
+def _combo(estrategia, contratos="1", tp="100", sl="600", w3=("60", "20", "1000"), w1=None,
+           trades=("100", "100"), nets=None):
+    """Filas anos 3 y 1 de una combinación. w = (win%, top3%, net$)."""
+    w1 = w1 or w3
+    out = []
+    for anos, (win, top3, net), tr in zip(("3", "1"), (w3, w1), trades):
+        out.append(dict(GOOD, simbolo="MNQ", estrategia=estrategia, contratos=contratos, tp_usd=tp, sl_usd=sl,
+                        anos=anos, trades=tr, win_rate_pct=win, top3_pct=top3, net_profit_usd=net,
+                        periodo="p%s" % anos))
+    return out
+
+
+def _keys(cands):
+    return [(c["estrategia"], c["contratos"], c["tp_usd"], c["sl_usd"]) for c in cands]
+
+
+def test_rank_candidates_filter_rules(tmp_path):
+    from server import rank_candidates
+    rows_in = (
+        _combo("ok")                                          # TP100/SL600: candidata
+        + _combo("ok", tp="100", sl="100")                    # 1:1 incluida
+        + _combo("ok", tp="300", sl="300")                    # 1:1 incluida
+        + _combo("tp600", tp="600", sl="600")                 # TP 600 fuera
+        + _combo("tp1000", tp="1000", sl="2000")              # TP 1000 fuera
+        + _combo("neg1", w1=("60", "20", "-5"))               # neto 1 año negativo
+        + _combo("cero3", w3=("60", "20", "0"))               # neto 0 no es > 0
+        + _combo("t29", trades=("100", "29"))                 # 29 trades en 1 año
+        + _combo("t30", trades=("30", "30"))                  # 30 trades: borde incluido
+        + _combo("solo3")[:1]                                 # falta la ventana de 1 año
+        + [dict(r, anos="6") for r in _combo("solo6")]        # ventana 6 no cuenta
+    )
+    rows = load_rows(write_csv(tmp_path / "r.csv", rows_in))
+    cands = rank_candidates(rows, W_REC1)
+    assert sorted(_keys(cands)) == [("ok", 1, 100, 100), ("ok", 1, 100, 600), ("ok", 1, 300, 300),
+                                    ("t30", 1, 100, 600)]
+
+
+def test_rank_candidates_dense_ranks_and_weighted_score(tmp_path):
+    from server import rank_candidates
+    rows_in = (
+        _combo("a", w3=("60", "20", "1000"), w1=("50", "30", "500"))
+        + _combo("b", w3=("60", "10", "800"), w1=("50", "30", "900"))
+        + _combo("c", w3=("40", "20", "800"), w1=("70", "40", "100"))
+    )
+    rows = load_rows(write_csv(tmp_path / "r.csv", rows_in))
+    by = {c["estrategia"]: c for c in rank_candidates(rows, W_REC1)}
+    # rango denso: win3 60,60,40 -> 1,1,2 (no 1,1,3); top3 menor mejor; net mayor mejor
+    assert by["a"]["rangos"] == {"3": {"win_rate_pct": 1, "top3_pct": 2, "net_profit_usd": 1},
+                                 "1": {"win_rate_pct": 2, "top3_pct": 1, "net_profit_usd": 2}}
+    assert by["b"]["rangos"] == {"3": {"win_rate_pct": 1, "top3_pct": 1, "net_profit_usd": 2},
+                                 "1": {"win_rate_pct": 2, "top3_pct": 1, "net_profit_usd": 1}}
+    assert by["c"]["rangos"] == {"3": {"win_rate_pct": 2, "top3_pct": 2, "net_profit_usd": 2},
+                                 "1": {"win_rate_pct": 1, "top3_pct": 2, "net_profit_usd": 3}}
+    assert {k: v["puntaje"] for k, v in by.items()} == {"a": 9, "b": 8, "c": 12}
+    # pesos Net$ 3, Win% 2, Top3% 1
+    by2 = {c["estrategia"]: c["puntaje"] for c in rank_candidates(rows, W_REC2)}
+    assert by2 == {"a": 2 * 3 + 3 + 3 * 3, "b": 2 * 3 + 2 + 3 * 3, "c": 2 * 3 + 4 + 3 * 5}
+    # orden: puntaje asc
+    assert [c["estrategia"] for c in rank_candidates(rows, W_REC1)] == ["b", "a", "c"]
+
+
+def test_recommend_weighted_top3_strategies_x_2_combos_and_min_two(tmp_path):
+    from server import recommend_weighted
+    rows_in = (
+        # "solo": la mejor combinación, pero única candidata -> excluida
+        _combo("solo", w3=("90", "5", "5000"))
+        + _combo("s1", contratos="1", w3=("80", "10", "3000"))
+        + _combo("s1", contratos="2", w3=("70", "20", "2000"))
+        + _combo("s1", contratos="3", w3=("10", "90", "10"))
+        + _combo("s2", contratos="1", w3=("75", "15", "2500"))
+        + _combo("s2", contratos="2", w3=("20", "80", "20"))
+        + _combo("s3", contratos="1", w3=("60", "30", "1500"))
+        + _combo("s3", contratos="2", w3=("30", "70", "30"))
+        + _combo("s4", contratos="1", w3=("50", "40", "1000"))
+        + _combo("s4", contratos="2", w3=("40", "60", "40"))
+    )
+    rows = load_rows(write_csv(tmp_path / "r.csv", rows_in))
+    out = recommend_weighted(rows, W_REC1)
+    assert out["candidatas"] == 10
+    assert [e["estrategia"] for e in out["estrategias"]] == ["s1", "s2", "s3"]
+    assert [[c["contratos"] for c in e["combinaciones"]] for e in out["estrategias"]] == [[1, 2], [1, 2], [1, 2]]
+    s1 = out["estrategias"][0]
+    assert s1["puntaje"] == s1["combinaciones"][0]["puntaje"]
+    c = s1["combinaciones"][0]
+    assert c["configuracion"] == "1c TP100/SL600"
+    assert set(c["ventanas"].keys()) == {"3", "1"}
+    assert set(c["ventanas"]["3"].keys()) == {"periodo", "trades", "win_rate_pct", "top3_pct", "net_profit_usd",
+                                              "profit_factor", "sharpe", "max_dd_usd"}
+    assert c["ventanas"]["3"]["periodo"] == "p3" and c["ventanas"]["1"]["periodo"] == "p1"
+
+
+def test_recommend_weighted_ties_by_estrategia_contratos_tp_sl(tmp_path):
+    from server import recommend_weighted
+    same = ("60", "20", "1000")
+    rows_in = (
+        _combo("zeta", tp="200", sl="600", w3=same) + _combo("zeta", tp="100", sl="600", w3=same)
+        + _combo("alfa", contratos="2", w3=same) + _combo("alfa", tp="300", sl="300", w3=same)
+        + _combo("alfa", tp="300", sl="600", w3=same)
+        + _combo("beta", w3=same) + _combo("beta", contratos="2", w3=same)
+        + _combo("gama", w3=same) + _combo("gama", contratos="4", w3=same)
+    )
+    rows = load_rows(write_csv(tmp_path / "r.csv", rows_in))
+    out = recommend_weighted(rows, W_REC1)
+    assert [e["estrategia"] for e in out["estrategias"]] == ["alfa", "beta", "gama"]
+    assert [c["configuracion"] for c in out["estrategias"][0]["combinaciones"]] == [
+        "1c TP300/SL300", "1c TP300/SL600"]
+
+
+def test_recommend_weighted_empty_without_candidates(tmp_path):
+    from server import recommend_weighted
+    rows = load_rows(write_csv(tmp_path / "r.csv", _combo("x", tp="600", sl="600")))
+    assert recommend_weighted(rows, W_REC1) == {"candidatas": 0, "estrategias": []}
+
+
+def _lists(out):
+    return [(e["estrategia"], [c["configuracion"] for c in e["combinaciones"]]) for e in out["estrategias"]]
+
+
+def test_recommend_weighted_real_csv_examples():
+    from server import recommend_weighted
+    rows = load_rows(REAL_CSV)
+    rec1 = recommend_weighted(rows, W_REC1)
+    rec2 = recommend_weighted(rows, W_REC2)
+    assert rec1["candidatas"] == 59 and rec2["candidatas"] == 59
+    assert _lists(rec1) == [
+        ("deberia_3_amarilla", ["1c TP100/SL600", "1c TP300/SL600"]),
+        ("delta_divergencia", ["2c TP100/SL600", "3c TP100/SL600"]),
+        ("pullback_ema", ["1c TP100/SL600", "1c TP200/SL600"]),
+    ]
+    assert _lists(rec2) == [
+        ("deberia_3_amarilla", ["1c TP100/SL600", "1c TP300/SL600"]),
+        ("deberia_3_verde", ["1c TP300/SL600", "1c TP300/SL300"]),
+        ("pullback_ema", ["1c TP200/SL600", "1c TP100/SL600"]),
+    ]
+
+
+def test_api_recomendaciones_shape(tmp_path):
+    rows_in = _combo("s1") + _combo("s1", contratos="2", w3=("50", "30", "500"))
+    client = create_app(write_csv(tmp_path / "r.csv", rows_in)).test_client()
+    res = client.get("/api/recomendaciones")
+    assert res.status_code == 200
+    recs = res.get_json()["recomendaciones"]
+    assert [r["titulo"] for r in recs] == ["Recomendación 1", "Recomendación 2"]
+    assert [r["prioridad"] for r in recs] == [REC1_PRIORIDAD, REC2_PRIORIDAD]
+    assert all(r["filtros"] == REC_FILTROS for r in recs)
+    assert recs[0]["criterios"] == ["win_rate_pct", "top3_pct", "net_profit_usd"]
+    assert recs[1]["criterios"] == ["net_profit_usd", "win_rate_pct", "top3_pct"]
+    assert recs[0]["pesos"] == W_REC1 and recs[1]["pesos"] == W_REC2
+    assert recs[0]["candidatas"] == 2
+    assert [e["estrategia"] for e in recs[0]["estrategias"]] == ["s1"]
+
+
+def test_index_has_recommendation_tabs_with_priority_on_top(tmp_path):
+    import re
+    client = create_app(write_csv(tmp_path / "r.csv", [GOOD])).test_client()
+    html = client.get("/").get_data(as_text=True)
+    import html as htmllib
+    sec = html[html.index('id="recomendaciones-tabs"'):]
+    sec = htmllib.unescape(sec[:sec.index("</section>")])
+    tabs = re.findall(r'<button[^>]*role="tab"[^>]*>([^<]+)</button>', sec)
+    assert tabs == ["Recomendación 1", "Recomendación 2"]
+    for n, prioridad in ((1, REC1_PRIORIDAD), (2, REC2_PRIORIDAD)):
+        panel = sec[sec.index('id="rec%d-panel"' % n):]
+        prio_at = panel.index(prioridad)
+        filt_at = panel.index(REC_FILTROS)
+        table_at = panel.index('id="rec%d-body"' % n)
+        assert prio_at < filt_at < table_at
+    # la sección va después del acordeón de S12, que sigue igual
+    assert html.index("</details>") < html.index('id="recomendaciones-tabs"') < html.index('id="results"')
+    heads1 = re.findall(r'<th[^>]*>([^<]+)</th>', sec[sec.index('id="rec1-panel"'):sec.index('id="rec2-panel"')])
+    heads2 = re.findall(r'<th[^>]*>([^<]+)</th>', sec[sec.index('id="rec2-panel"'):])
+    assert heads1 == ["Estrategia", "Configuración", "Período", "Trades", "Win%", "Top3%", "Net$", "PF",
+                      "Sharpe", "Max DD", "Puntaje"]
+    assert heads2 == ["Estrategia", "Configuración", "Período", "Trades", "Net$", "Win%", "Top3%", "PF",
+                      "Sharpe", "Max DD", "Puntaje"]

@@ -199,6 +199,61 @@
   });
   recAnos.addEventListener("change", renderRecommended);
 
+  // --- Recomendación 1 y 2: tabs; el ranking se calcula en el servidor (/api/recomendaciones). ---
+  const tabButtons = document.querySelectorAll('#recomendaciones-tabs [role="tab"]');
+  tabButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      tabButtons.forEach((b) => {
+        const on = b === btn;
+        b.setAttribute("aria-selected", on ? "true" : "false");
+        document.getElementById(b.dataset.panel).hidden = !on;
+      });
+    });
+  });
+
+  const CRIT_DIGITS = { win_rate_pct: 1, top3_pct: 1, net_profit_usd: 2 };
+  const VENTANAS = ["3", "1"];
+
+  function renderWeighted(rec) {
+    const body = document.getElementById(rec.id + "-body");
+    const status = document.getElementById(rec.id + "-status");
+    if (!body) return;
+    body.innerHTML = "";
+    const crits = (body.dataset.criterios || "").split(",");
+    for (const e of rec.estrategias) {
+      for (const c of e.combinaciones) {
+        VENTANAS.forEach((a, i) => {
+          const w = c.ventanas[a] || {};
+          const tr = document.createElement("tr");
+          if (i === 0) tr.className = "wrec-first";
+          tr.appendChild(cell(c.estrategia, "l"));
+          tr.appendChild(cell(c.configuracion, "l"));
+          tr.appendChild(cell((w.periodo || "—") + " (" + a + (a === "1" ? " año)" : " años)"), "l"));
+          tr.appendChild(cell(fmt(w.trades, 0)));
+          for (const k of crits) tr.appendChild(cell(fmt(w[k], CRIT_DIGITS[k])));
+          tr.appendChild(cell(fmt(w.profit_factor)));
+          tr.appendChild(cell(fmt(w.sharpe)));
+          tr.appendChild(cell(fmt(w.max_dd_usd)));
+          tr.appendChild(cell(fmt(c.puntaje, 0)));
+          body.appendChild(tr);
+        });
+      }
+    }
+    if (status) status.textContent = rec.candidatas + " candidatas" + (rec.estrategias.length ? "" : "; sin datos");
+  }
+
+  async function loadWeighted() {
+    try {
+      const res = await fetch("/api/recomendaciones");
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      for (const rec of (await res.json()).recomendaciones) renderWeighted(rec);
+    } catch (err) {
+      document.querySelectorAll('#recomendaciones-tabs [id$="-status"]').forEach((s) => {
+        s.textContent = "Error al cargar: " + err.message;
+      });
+    }
+  }
+
   fStrategy.addEventListener("change", render);
   fSymbol.addEventListener("change", render);
   fAnos.addEventListener("change", render);
@@ -209,6 +264,8 @@
     load();
     // Recarga las recomendadas si ya se abrieron alguna vez.
     if (recLoaded || recEl.open) loadRecommended();
+    loadWeighted();
   });
   load();
+  loadWeighted();
 })();

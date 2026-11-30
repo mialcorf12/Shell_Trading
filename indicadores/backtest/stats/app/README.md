@@ -43,6 +43,31 @@ API: `{"por_tp": {"100": [{"estrategia", "tp_usd", "sl_usd", "contratos", "aprue
 "neto_by_anos": {"6", "3", "1"}, "detalle": {"6": {...}, "3": {...}, "1": {...}}}], ...}}`;
 valores faltantes como `null`.
 
+## Recomendación 1 y Recomendación 2
+
+Sección con dos tabs debajo del acordeón (que no cambia), visible al cargar la página.
+Cada tab muestra arriba el orden de prioridad, debajo los filtros y luego la tabla. El
+ranking se calcula en el servidor en cada pedido (`recommend_weighted(rows, pesos)` en
+`server.py`) y la página lo pide a `/api/recomendaciones` (también con **Recargar**).
+
+- Filtros (ambas): TP < 600 (incluye 1:1), ventanas 3 y 1 años, Net$ > 0 y al menos 30
+  trades en ambas. Combinación = (estrategia, contratos, TP, SL); debe tener las dos ventanas.
+- Puntaje: en cada ventana (3 y 1) y criterio, rango denso sobre las candidatas (1 = mejor,
+  iguales comparten rango): Win% mayor mejor, Top3% menor mejor, Net$ mayor mejor.
+  Puntaje = suma de peso x rango (6 términos); menor es mejor.
+- **Recomendación 1**: Win% 1, Top3% 1, Net$ 1 (mismo peso).
+- **Recomendación 2**: Net$ 3, Win% 2, Top3% 1; las columnas de criterio van en orden
+  Net$, Win%, Top3%.
+- Solo estrategias con 2 o más candidatas, ordenadas por el puntaje de su mejor
+  combinación; se muestran las 3 primeras con sus 2 mejores combinaciones. Empates por
+  estrategia, contratos, TP y SL ascendente.
+- Tabla: dos filas por combinación (3 años y 1 año) con Estrategia, Configuración
+  (`Nc TPx/SLy`), Período, Trades, Win%, Top3%, Net$, PF, Sharpe, Max DD y Puntaje.
+
+API: `{"recomendaciones": [{"id", "titulo", "prioridad", "filtros", "criterios", "pesos",
+"candidatas", "estrategias": [{"estrategia", "puntaje", "combinaciones": [{"configuracion",
+"puntaje", "rangos", "ventanas": {"3": {...}, "1": {...}}, ...}]}]}, ...]}`.
+
 ## Cómo correrlo
 
 ```bash

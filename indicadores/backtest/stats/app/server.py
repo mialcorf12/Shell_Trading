@@ -172,13 +172,117 @@ def recommend(rows: list[dict], top_n: int = 5) -> dict:
     }
 
 
+# --- Recomendación 1 y 2 (S15): ranking ponderado por rangos densos en las ventanas 3 y 1 años. ---
+WEIGHTED_WINDOWS = (3, 1)
+WEIGHTED_TP_MAX = 600  # exclusivo: TP < 600 (incluye 1:1)
+WEIGHTED_MIN_TRADES = 30
+# Criterio -> True si mayor es mejor.
+WEIGHTED_CRITERIA = {"win_rate_pct": True, "top3_pct": False, "net_profit_usd": True}
+WEIGHTED_DETAIL = ["periodo", "trades", "win_rate_pct", "top3_pct", "net_profit_usd",
+                   "profit_factor", "sharpe", "max_dd_usd"]
+REC_FILTROS = "TP < 600 (incluye 1:1), ventanas 3 y 1 años, Net$ > 0 y al menos 30 trades en ambas"
+RECOMENDACIONES = [
+    {
+        "id": "rec1",
+        "titulo": "Recomendación 1",
+        "prioridad": ("Orden de prioridad: Win% (más alto mejor), Top3% (más bajo mejor, la ganancia "
+                      "depende menos de 3 trades), Net$ (más alto mejor), mismo peso."),
+        "criterios": ["win_rate_pct", "top3_pct", "net_profit_usd"],
+        "pesos": {"win_rate_pct": 1, "top3_pct": 1, "net_profit_usd": 1},
+    },
+    {
+        "id": "rec2",
+        "titulo": "Recomendación 2",
+        "prioridad": "Orden de prioridad: Net$ (peso 3), Win% (peso 2), Top3% (peso 1).",
+        "criterios": ["net_profit_usd", "win_rate_pct", "top3_pct"],
+        "pesos": {"net_profit_usd": 3, "win_rate_pct": 2, "top3_pct": 1},
+    },
+]
+CRITERIO_LABEL = {"win_rate_pct": "Win%", "top3_pct": "Top3%", "net_profit_usd": "Net$"}
+
+
+def _dense_ranks(values: list, higher_better: bool) -> list[int]:
+    """Rango denso (1 = mejor; iguales, mismo rango). Un valor sin dato va después del peor."""
+    distinct = sorted({v for v in values if v is not None}, reverse=higher_better)
+    pos = {v: i + 1 for i, v in enumerate(distinct)}
+    return [pos[v] if v is not None else len(distinct) + 1 for v in values]
+
+
+def _is_weighted_candidate(win: dict) -> bool:
+    for a in WEIGHTED_WINDOWS:
+        r = win.get(a)
+        if r is None or (r.get("net_profit_usd") or 0) <= 0 or (r.get("trades") or 0) < WEIGHTED_MIN_TRADES:
+            return False
+    return True
+
+
+def rank_candidates(rows: list[dict], weights: dict) -> list[dict]:
+    """Candidatas (estrategia, contratos, tp_usd, sl_usd) con puntaje ponderado, de mejor a peor.
+
+    Solo TP < 600 y ventanas 3 y 1 años; candidata si ambas ventanas tienen neto > 0 y al menos
+    30 trades. En cada ventana y criterio, rango denso sobre las candidatas; puntaje = suma de
+    peso x rango (menor es mejor). Empates: estrategia, contratos, tp, sl ascendente.
+    """
+    groups: dict = {}
+    for r in rows:
+        if r.get("tp_usd") is None or r["tp_usd"] >= WEIGHTED_TP_MAX or r.get("anos") not in WEIGHTED_WINDOWS:
+            continue
+        key = (r["estrategia"], r["contratos"], r["tp_usd"], r["sl_usd"])
+        # Si hubiera filas repetidas para la misma ventana se conserva la primera.
+        groups.setdefault(key, {}).setdefault(r["anos"], r)
+    cands = [(key, win) for key, win in groups.items() if _is_weighted_candidate(win)]
+
+    ranks: dict = {}
+    for a in WEIGHTED_WINDOWS:
+        for crit, higher in WEIGHTED_CRITERIA.items():
+            ranks[(a, crit)] = _dense_ranks([win[a].get(crit) for _, win in cands], higher)
+
+    out = []
+    for i, ((estrategia, contratos, tp, sl), win) in enumerate(cands):
+        rangos = {str(a): {c: ranks[(a, c)][i] for c in WEIGHTED_CRITERIA} for a in WEIGHTED_WINDOWS}
+        puntaje = sum(weights.get(c, 0) * ranks[(a, c)][i] for a in WEIGHTED_WINDOWS for c in WEIGHTED_CRITERIA)
+        out.append({
+            "estrategia": estrategia,
+            "contratos": contratos,
+            "tp_usd": _clean(tp),
+            "sl_usd": _clean(sl),
+            "configuracion": "%sc TP%s/SL%s" % (contratos, _num_key(tp), _num_key(sl)),
+            "puntaje": _clean(puntaje),
+            "rangos": rangos,
+            "ventanas": {str(a): {k: _clean(win[a].get(k)) for k in WEIGHTED_DETAIL} for a in WEIGHTED_WINDOWS},
+        })
+    out.sort(key=lambda c: (c["puntaje"], c["estrategia"], c["contratos"], c["tp_usd"], c["sl_usd"]))
+    return out
+
+
+def recommend_weighted(rows: list[dict], weights: dict, top_strategies: int = 3,
+                       top_combos: int = 2, min_candidates: int = 2) -> dict:
+    """Top `top_strategies` estrategias (con al menos `min_candidates` candidatas) ordenadas por el
+    puntaje de su mejor combinación, cada una con sus `top_combos` mejores combinaciones."""
+    cands = rank_candidates(rows, weights)
+    by_strategy: dict = {}
+    for c in cands:  # ya vienen ordenadas: la primera de cada estrategia es su mejor
+        by_strategy.setdefault(c["estrategia"], []).append(c)
+    eligible = [combos for combos in by_strategy.values() if len(combos) >= min_candidates]
+    eligible.sort(key=lambda cs: (cs[0]["puntaje"], cs[0]["estrategia"], cs[0]["contratos"],
+                                  cs[0]["tp_usd"], cs[0]["sl_usd"]))
+    return {
+        "candidatas": len(cands),
+        "estrategias": [
+            {"estrategia": cs[0]["estrategia"], "puntaje": cs[0]["puntaje"], "combinaciones": cs[:top_combos]}
+            for cs in eligible[:top_strategies]
+        ],
+    }
+
+
 def create_app(csv_path: Path = DEFAULT_CSV) -> Flask:
     app = Flask(__name__)
     app.config["STATS_CSV"] = Path(csv_path)
 
     @app.get("/")
     def index():
-        return render_template("index.html")
+        return render_template("index.html", recomendaciones=RECOMENDACIONES, rec_filtros=REC_FILTROS,
+                               criterio_label=CRITERIO_LABEL)
 
     @app.get("/api/results")
     def results():
@@ -202,6 +306,13 @@ def create_app(csv_path: Path = DEFAULT_CSV) -> Flask:
         # Sin ordenar claves: jsonify ordena por texto ("1000" antes de "200") y el TP va en orden numérico.
         body = json.dumps({"por_tp": recommend(load_rows(app.config["STATS_CSV"]))}, ensure_ascii=False)
         return Response(body, mimetype="application/json")
+
+    @app.get("/api/recomendaciones")
+    def recomendaciones():
+        rows = load_rows(app.config["STATS_CSV"])
+        recs = [dict(rec, filtros=REC_FILTROS, **recommend_weighted(rows, rec["pesos"]))
+                for rec in RECOMENDACIONES]
+        return Response(json.dumps({"recomendaciones": recs}, ensure_ascii=False), mimetype="application/json")
 
     return app
 
