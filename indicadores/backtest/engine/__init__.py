@@ -123,7 +123,7 @@ def notas_base(simbolo=DEFAULT_SIMBOLO):
     """Texto estándar de ``notas`` para un instrumento."""
     ins = INSTRUMENTS[simbolo]
     return ("motor python; %s %s USD/punto; fills en cierre; SL prioridad si ambos; "
-            "comision %s/lado (supuesto); slippage 1 tick"
+            "comision %s/lado (supuesto); slippage 1 tick; sin posiciones 16:00-18:40 ET (cierre forzado 15:59)"
             % (ins.simbolo, _fmt_num(ins.point_value), _fmt_num(ins.commission_side)))
 
 

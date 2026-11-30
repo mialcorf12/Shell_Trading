@@ -192,7 +192,8 @@ def test_instrument_table_mnq_and_nq():
 
 def test_mnq_notas_text():
     assert NOTAS == ("motor python; MNQ 2 USD/punto; fills en cierre; SL prioridad si ambos; "
-                     "comision 2/lado (supuesto); slippage 1 tick")
+                     "comision 2/lado (supuesto); slippage 1 tick; "
+                     "sin posiciones 16:00-18:40 ET (cierre forzado 15:59)")
     assert notas_base("NQ").startswith("motor python; NQ 20 USD/punto; ")
     assert notas_for(2, "MNQ").endswith(NOTAS) and notas_for(2, "MNQ").startswith("2 contratos; ")
 
@@ -520,3 +521,106 @@ def test_trades_json_name_has_simbolo_prefix_contracts_and_anos_suffix():
         os.path.join("d", "MNQ_deberia_2_verde_tp1000_sl2000_c4_a3.json"))
     assert trades_json_path("d", "MNQ", "deberia_2_verde", 100, 600, 1).endswith(
         os.path.join("d", "MNQ_deberia_2_verde_tp100_sl600_c1_a6.json"))
+
+
+# ---------- bloqueo 16:00-18:40 ET (L18) ----------
+
+def bars_at(rows):
+    """rows: lista de (marca de cierre, high, low, close); open = close; volumen 1."""
+    b = Bars()
+    for stamp, h, l, c in rows:
+        b.append(stamp_to_open_minute(stamp), c, h, l, c, 1.0)
+    return b
+
+
+def test_bloqueo_long_forced_exit_on_bar_closing_1559_with_slippage():
+    b = bars_at([("2024-01-02 15:50:00", 100, 100, 100),
+                 ("2024-01-02 15:58:00", 101, 99, 100),
+                 ("2024-01-02 15:59:00", 103, 99, 102),
+                 ("2024-01-02 16:00:00", 200, 0, 100)])
+    (t,) = simulate(b, flags(4, [0]), flags(4, []), 100, 600, instrument=NQ)
+    assert (t.reason, t.exit_index, t.exit) == ("CIERRE", 2, 102 - 0.25)
+    assert t.pnl_usd == (101.75 - 100.25) * 20 - 4
+
+
+def test_bloqueo_short_forced_exit_close_plus_tick():
+    b = bars_at([("2024-01-02 15:00:00", 100, 100, 100),
+                 ("2024-01-02 15:59:00", 101, 97, 98)])
+    (t,) = simulate(b, flags(2, []), flags(2, [0]), 100, 600, instrument=NQ)
+    assert (t.reason, t.exit_index, t.exit) == ("CIERRE", 1, 98.25)
+    assert t.pnl_usd == (99.75 - 98.25) * 20 - 4
+
+
+def test_bloqueo_tp_inside_1559_bar_wins_over_forced_exit():
+    b = bars_at([("2024-01-02 15:00:00", 100, 100, 100),
+                 ("2024-01-02 15:59:00", 106, 100, 101)])
+    (t,) = simulate(b, flags(2, [0]), flags(2, []), 100, 600, instrument=NQ)
+    assert t.reason == "TP" and t.exit == 105.25
+
+
+def test_bloqueo_no_entries_on_bars_closing_1559_to_1839():
+    for stamp in ("2024-01-02 15:59:00", "2024-01-02 16:00:00", "2024-01-02 17:30:00",
+                  "2024-01-02 18:39:00"):
+        b = bars_at([(stamp, 100, 100, 100), ("2024-01-02 23:00:00", 106, 100, 100)])
+        assert simulate(b, flags(2, [0]), flags(2, []), 100, 600, instrument=NQ) == [], stamp
+
+
+def test_bloqueo_entries_allowed_at_1558_and_1840():
+    b = bars_at([("2024-01-02 18:40:00", 100, 100, 100), ("2024-01-02 18:41:00", 106, 100, 100)])
+    (t,) = simulate(b, flags(2, [0]), flags(2, []), 100, 600, instrument=NQ)
+    assert t.entry_index == 0 and t.reason == "TP"
+    b2 = bars_at([("2024-01-02 15:58:00", 100, 100, 100), ("2024-01-02 15:59:00", 100, 100, 100)])
+    (s,) = simulate(b2, flags(2, [0]), flags(2, []), 100, 600, instrument=NQ)
+    assert s.entry_index == 0 and s.reason == "CIERRE" and s.exit_index == 1
+
+
+def test_bloqueo_overnight_position_after_1840_survives_until_next_window():
+    b = bars_at([("2024-01-02 18:45:00", 100, 100, 100),
+                 ("2024-01-03 09:00:00", 101, 99, 100),
+                 ("2024-01-03 15:59:00", 101, 99, 101)])
+    (t,) = simulate(b, flags(3, [0]), flags(3, []), 100, 600, instrument=NQ)
+    assert (t.reason, t.exit_index) == ("CIERRE", 2)
+
+
+def test_bloqueo_data_gap_over_window_exits_at_last_bar_before_it():
+    b = bars_at([("2024-01-02 15:00:00", 100, 100, 100),
+                 ("2024-01-02 15:30:00", 101, 99, 100.5),
+                 ("2024-01-02 19:00:00", 200, 0, 100)])
+    (t,) = simulate(b, flags(3, [0]), flags(3, []), 100, 600, instrument=NQ)
+    assert (t.reason, t.exit_index, t.exit) == ("CIERRE", 1, 100.25)
+
+
+def test_bloqueo_rule_in_notas():
+    assert "sin posiciones 16:00-18:40 ET" in notas_base("MNQ")
+
+
+def test_bloqueo_holiday_early_close_exits_at_last_bar_before_halt():
+    # feriado: la sesión corta a las 13:00 y reabre 18:00 (sin vela 15:59)
+    b = bars_at([("2024-01-15 10:00:00", 100, 100, 100),
+                 ("2024-01-15 13:00:00", 101, 99, 100.5),
+                 ("2024-01-15 18:01:00", 200, 0, 100)])
+    (t,) = simulate(b, flags(3, [0]), flags(3, []), 100, 600, instrument=NQ)
+    assert (t.reason, t.exit_index, t.exit) == ("CIERRE", 1, 100.25)
+
+
+def test_bloqueo_no_entry_on_last_bar_before_halt():
+    # la próxima vela cae después del inicio del bloqueo: NT8 ya estaría saliendo por
+    # cierre de sesión, así que no se entra (evita entrar y salir en la misma vela)
+    b = bars_at([("2024-01-15 13:00:00", 100, 100, 100),
+                 ("2024-01-15 18:45:00", 106, 100, 100)])
+    assert simulate(b, flags(2, [0]), flags(2, []), 100, 600, instrument=NQ) == []
+
+
+def test_bloqueo_missing_1559_bar_but_1600_present_exits_at_1558():
+    b = bars_at([("2024-01-02 15:00:00", 100, 100, 100),
+                 ("2024-01-02 15:58:00", 101, 99, 100.5),
+                 ("2024-01-02 16:00:00", 200, 0, 100)])
+    (t,) = simulate(b, flags(3, [0]), flags(3, []), 100, 600, instrument=NQ)
+    assert (t.reason, t.exit_index, t.exit) == ("CIERRE", 1, 100.25)
+
+
+def test_bloqueo_sl_inside_1559_bar_wins_over_forced_exit():
+    b = bars_at([("2024-01-02 15:00:00", 100, 100, 100),
+                 ("2024-01-02 15:59:00", 101, 60, 100)])
+    (t,) = simulate(b, flags(2, [0]), flags(2, []), 100, 600, instrument=NQ)
+    assert t.reason == "SL" and t.exit_index == 1

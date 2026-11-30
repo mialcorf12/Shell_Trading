@@ -14,6 +14,20 @@ Orden por vela i (como Pine con ``process_orders_on_close=true``):
 
 Una posición todavía abierta al final de los datos no cuenta como operación.
 
+Bloqueo 16:00-18:40 ET (regla fundamental, igual que la estrategia NT8): no se
+mantienen posiciones abiertas ni se abren nuevas en ese horario. Por marca de
+CIERRE de la vela (``om + 1``):
+
+* Sin entradas en velas que cierran en [15:59, 18:40): la orden se llenaría con
+  la cuenta obligada a quedar plana. Desde la vela que cierra 18:40 se puede entrar.
+* Con posición abierta, en la vela que cierra en [15:59, 18:40) se revisa primero
+  TP/SL (paso 1) y, si sigue abierta, sale a mercado al cierre con 1 tick de
+  slippage (``reason = "CIERRE"``). La vela que cierra 15:59 es la última antes
+  de las 16:00, así que la salida se llena antes del bloqueo.
+* Si no existe la vela que cierra 15:59 (hueco de datos o cierre anticipado de
+  feriado, p. ej. 13:00), sale al cierre de la última vela anterior al bloqueo.
+  Tampoco se entra en esa última vela (NT8 ya estaría saliendo por cierre de sesión).
+
 Contratos ``qty``: TP/SL son USD TOTALES de la operación (todos los contratos),
 así que la distancia en puntos se divide entre qty: ``points_for`` =
 usd / (point_value x qty) (MNQ, SL 600: qty 1 -> 300 puntos, qty 4 -> 75).
@@ -43,7 +57,7 @@ class Trade:
     entry: float
     exit: float
     pnl_usd: float
-    reason: str  # "TP" | "SL"
+    reason: str  # "TP" | "SL" | "CIERRE"
 
 
 def entry_candidates(buy, sell, start=0, edge=True):
@@ -60,6 +74,27 @@ def entry_candidates(buy, sell, start=0, edge=True):
         elif si and (not edge or i == 0 or not sell[i - 1]):
             out.append((i, -1))
     return out
+
+
+BLOQUEO_INI = 16 * 60  # 16:00 ET: sin posiciones desde aqui
+BLOQUEO_FIN = 18 * 60 + 40  # 18:40 ET: se puede volver a entrar
+
+
+def en_bloqueo(om_i):
+    """True si la vela (apertura ``om_i``) cierra en [15:59, 18:40) ET."""
+    c = (om_i + 1) % 1440
+    return BLOQUEO_INI - 1 <= c < BLOQUEO_FIN
+
+
+def cruza_bloqueo(om_prev, om_j):
+    """True si la vela j cierra DESPUÉS del inicio del bloqueo (cierre 15:59) siguiente
+    al cierre de la vela anterior sin que exista la vela que cierra 15:59: hueco de datos
+    (cierre anticipado de feriado, falta de velas). La posición debió salir antes."""
+    tp, tj = om_prev + 1, om_j + 1
+    ws = (tp // 1440) * 1440 + BLOQUEO_INI - 1
+    if tp >= ws:
+        ws += 1440
+    return tj > ws
 
 
 def points_for(usd, instrument, qty=1):
@@ -88,7 +123,7 @@ def simulate(bars, buy, sell, tp_usd, sl_usd, start=0, edge=True,
     """``instrument``: ``engine.Instrument`` (por defecto el de ``DEFAULT_SIMBOLO``)."""
     ins = instrument if instrument is not None else INSTRUMENTS[DEFAULT_SIMBOLO]
     point_value, tick, commission_rt = ins.point_value, ins.tick, ins.commission_rt
-    high, low, close = bars.high, bars.low, bars.close
+    high, low, close, om = bars.high, bars.low, bars.close, bars.om
     n = len(close)
     tp_pts = points_for(tp_usd, ins, qty)
     sl_pts = points_for(sl_usd, ins, qty)
@@ -97,40 +132,38 @@ def simulate(bars, buy, sell, tp_usd, sl_usd, start=0, edge=True,
     trades = []
     free_from = 0  # primera vela en la que se puede entrar (cuenta plana)
     for i, side in candidates:
-        if i < free_from:
+        if i < free_from or en_bloqueo(om[i]) or (i + 1 < n and cruza_bloqueo(om[i], om[i + 1])):
             continue
-        if side == 1:
-            entry = close[i] + tick
-            sl_px = entry - sl_pts
-            tp_px = entry + tp_pts
-            j = i + 1
-            while j < n:
+        entry = close[i] + side * tick
+        sl_px = entry - side * sl_pts
+        tp_px = entry + side * tp_pts
+        j = i + 1
+        while j < n:
+            if cruza_bloqueo(om[j - 1], om[j]):
+                j -= 1
+                ex, reason = close[j] - side * tick, "CIERRE"
+                break
+            if side == 1:
                 if low[j] <= sl_px:
                     ex, reason = sl_px - tick, "SL"
                     break
                 if high[j] >= tp_px:
                     ex, reason = tp_px, "TP"
                     break
-                j += 1
             else:
-                return trades
-            pnl = (ex - entry) * point_value * qty - commission_rt * qty
-        else:
-            entry = close[i] - tick
-            sl_px = entry + sl_pts
-            tp_px = entry - tp_pts
-            j = i + 1
-            while j < n:
                 if high[j] >= sl_px:
                     ex, reason = sl_px + tick, "SL"
                     break
                 if low[j] <= tp_px:
                     ex, reason = tp_px, "TP"
                     break
-                j += 1
-            else:
-                return trades
-            pnl = (entry - ex) * point_value * qty - commission_rt * qty
+            if en_bloqueo(om[j]):
+                ex, reason = close[j] - side * tick, "CIERRE"
+                break
+            j += 1
+        else:
+            return trades
+        pnl = (ex - entry) * side * point_value * qty - commission_rt * qty
         trades.append(Trade(i, j, side, entry, ex, pnl, reason))
         free_from = j  # step 1 deja la cuenta plana antes de step 3 en la vela j
     return trades
